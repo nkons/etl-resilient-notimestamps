@@ -1,0 +1,99 @@
+name: du-chapters-etl
+
+# Default `docker compose up` brings up Postgres and runs the pipeline once.
+# Optional profiles:
+#   --profile scheduler  daily loop, mimicking Cloud Scheduler
+#   --profile test       the test suite against this Postgres
+#   --profile tools      Adminer, to browse the data at http://localhost:8080
+
+x-db-env: &db-env
+  POSTGRES_USER: ${POSTGRES_USER:-du_etl}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-du_etl_password}
+  POSTGRES_DB: ${POSTGRES_DB:-du}
+
+x-etl-env: &etl-env
+  DU_DATABASE_URL: postgresql://${POSTGRES_USER:-du_etl}:${POSTGRES_PASSWORD:-du_etl_password}@postgres:5432/${POSTGRES_DB:-du}
+  DU_STATES: ${DU_STATES:-CA}
+  DU_ENVIRONMENT: local
+  DU_LOG_LEVEL: ${DU_LOG_LEVEL:-INFO}
+  DU_SCHEDULE_INTERVAL_MINUTES: ${DU_SCHEDULE_INTERVAL_MINUTES:-1440}
+  DU_RECONCILE_INTERVAL_HOURS: ${DU_RECONCILE_INTERVAL_HOURS:-20}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment: *db-env
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # Dependent services wait for this, so the ETL never races the database.
+      test:
+        ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-du_etl} -d ${POSTGRES_DB:-du}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  etl:
+    build:
+      context: .
+      target: runtime
+    image: du-chapters-etl:local
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment: *etl-env
+    # --migrate keeps a fresh clone to a single command.
+    command: ["run", "--migrate", "--trigger", "compose"]
+
+  scheduler:
+    profiles: ["scheduler"]
+    build:
+      context: .
+      target: runtime
+    image: du-chapters-etl:local
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment: *etl-env
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "-c"]
+    # A failed run must not kill the loop; the next tick retries, exactly as
+    # Cloud Scheduler would. Set SCHEDULER_SLEEP_SECONDS to something short to
+    # watch it cycle without waiting a day.
+    command:
+      - |
+        du-etl migrate
+        while true; do
+          du-etl run --trigger scheduler || echo "run failed, continuing"
+          sleep ${SCHEDULER_SLEEP_SECONDS:-86400}
+        done
+
+  tests:
+    profiles: ["test"]
+    build:
+      context: .
+      target: dev
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      <<: *etl-env
+      TEST_DATABASE_URL: postgresql://${POSTGRES_USER:-du_etl}:${POSTGRES_PASSWORD:-du_etl_password}@postgres:5432/${POSTGRES_DB:-du}
+    command: ["-q", "--cov", "--cov-report=term-missing"]
+
+  adminer:
+    profiles: ["tools"]
+    image: adminer:4
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${ADMINER_PORT:-8080}:8080"
+    environment:
+      ADMINER_DEFAULT_SERVER: postgres
+
+volumes:
+  pgdata:

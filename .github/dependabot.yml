@@ -1,0 +1,37 @@
+version: 2
+
+updates:
+  - package-ecosystem: pip
+    directory: "/"
+    schedule:
+      interval: weekly
+    groups:
+      # One PR for routine updates; security bumps still come through alone.
+      python-minor:
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: docker
+    directory: "/"
+    schedule:
+      interval: weekly
+    ignore:
+      # The image must run the Python that CI tests on (PYTHON_VERSION in
+      # ci.yml, requires-python in pyproject.toml). Move all three together,
+      # by hand, rather than the image alone.
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: terraform
+    directory: "/terraform"
+    schedule:
+      interval: monthly
+    ignore:
+      # A major provider release changes resource behaviour, which `validate`
+      # cannot catch. Upgrade by hand, with a plan against a real project.
+      - dependency-name: hashicorp/google
+        versions: [">= 7.0"]

@@ -1,0 +1,282 @@
+name: CD
+
+# Every merge to main produces a version tag and a deployment. Squash, merge and
+# rebase all land as a push to main, so this covers all three.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Existing version tag to redeploy, e.g. v1.4.2. Blank = build HEAD."
+        required: false
+        type: string
+
+# Deploys must never interleave, and must never be cancelled mid-flight.
+concurrency:
+  group: cd-main
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+
+jobs:
+  version:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      is_new: ${{ steps.resolve.outputs.is_new }}
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Tags and full history are needed to find the previous release and
+          # read the commits since it.
+          fetch-depth: 0
+
+      - name: Compute the next version
+        id: resolve
+        env:
+          REQUESTED: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+
+          # A manual redeploy names an existing tag; nothing new is created, and
+          # the commit comes from the tag rather than from HEAD.
+          if [ -n "$REQUESTED" ]; then
+            if ! sha=$(git rev-list -n1 "$REQUESTED" 2>/dev/null); then
+              echo "::error::tag $REQUESTED does not exist"
+              exit 1
+            fi
+            {
+              echo "version=$REQUESTED"
+              echo "sha=$sha"
+              echo "is_new=false"
+            } >> "$GITHUB_OUTPUT"
+            echo "Redeploying $REQUESTED ($sha)"
+            exit 0
+          fi
+
+          # Strict match: a pre-release tag such as v3.0.0-rc1 must not be parsed
+          # as a version here, or the arithmetic below fails on "0-rc1".
+          latest=$(git tag -l 'v*' --sort=-v:refname \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)
+
+          if [ -z "$latest" ]; then
+            next="v0.1.0"
+          else
+            IFS=. read -r major minor patch <<< "${latest#v}"
+            # Conventional Commits decide the bump; anything unrecognised is a
+            # patch, so an unlabelled merge can never silently imply a feature.
+            subjects=$(git log --format='%s%n%b' "${latest}..HEAD")
+            if grep -qE '^(BREAKING CHANGE:|[a-z]+(\(.+\))?!:)' <<< "$subjects"; then
+              next="v$((major + 1)).0.0"
+            elif grep -qE '^feat(\(.+\))?:' <<< "$subjects"; then
+              next="v${major}.$((minor + 1)).0"
+            else
+              next="v${major}.${minor}.$((patch + 1))"
+            fi
+          fi
+
+          {
+            echo "version=$next"
+            echo "sha=${{ github.sha }}"
+            echo "is_new=true"
+          } >> "$GITHUB_OUTPUT"
+          echo "Previous: ${latest:-none}  ->  next: $next" >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: Build and publish
+    runs-on: ubuntu-latest
+    needs: [version]
+    # Nothing to publish to until a project is configured, so a fresh repository
+    # skips rather than failing on credentials that do not exist yet.
+    if: ${{ !inputs.version && vars.GCP_PROJECT_ID != '' }}
+
+    permissions:
+      contents: read
+      # Workload Identity Federation: no long-lived service account key exists.
+      id-token: write
+      attestations: write
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - uses: google-github-actions/setup-gcloud@v3
+
+      - name: Let Docker push to Artifact Registry
+        # Installs a credential helper for this host using the token minted
+        # above; no registry password is stored anywhere.
+        run: gcloud auth configure-docker "${{ vars.GCP_REGION }}-docker.pkg.dev" --quiet
+
+      - name: Resolve the image path
+        id: image
+        run: |
+          repo="${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.ARTIFACT_REPOSITORY }}"
+          echo "path=$repo/${{ vars.IMAGE_NAME || 'du-chapters-etl' }}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: runtime
+          push: true
+          # The commit SHA is the immutable identity; the version and `latest`
+          # are moving pointers to it.
+          tags: |
+            ${{ steps.image.outputs.path }}:${{ github.sha }}
+            ${{ steps.image.outputs.path }}:${{ needs.version.outputs.version }}
+            ${{ steps.image.outputs.path }}:latest
+          labels: |
+            org.opencontainers.image.version=${{ needs.version.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Attest provenance
+        # GitHub can only persist attestations for public repositories (or with
+        # GitHub Advanced Security), so this is skipped on a private repo rather
+        # than failing the build. Artifact Analysis in GCP is the equivalent if
+        # provenance is needed while the repository stays private.
+        if: github.event.repository.visibility == 'public'
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ${{ steps.image.outputs.path }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+  deploy:
+    name: Deploy to Cloud Run
+    runs-on: ubuntu-latest
+    needs: [version, publish]
+    # Two conditions. `!cancelled()` keeps this running when `publish` is skipped
+    # on a manual redeploy, which would otherwise skip this job too. The
+    # GCP_PROJECT_ID check skips deployment entirely until a target is
+    # configured, so the first push to a fresh repository builds and publishes
+    # without failing on credentials that do not exist yet.
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && vars.GCP_PROJECT_ID != '' }}
+
+    environment: ${{ vars.DEPLOY_ENVIRONMENT || 'dev' }}
+
+    permissions:
+      contents: read
+      # Workload Identity Federation: no long-lived service account key exists.
+      id-token: write
+
+    steps:
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - uses: google-github-actions/setup-gcloud@v3
+
+      - name: Record the current image for rollback
+        id: current
+        run: |
+          current=$(gcloud run jobs describe "${{ vars.JOB_NAME }}" \
+            --region "${{ vars.GCP_REGION }}" \
+            --format 'value(template.template.containers[0].image)')
+          echo "image=$current" >> "$GITHUB_OUTPUT"
+          echo "Current image: $current"
+
+      - name: Deploy
+        id: deploy
+        run: |
+          # Deliberately the commit SHA, not the version tag. If a deploy of
+          # vX.Y.Z fails before its git tag is pushed, the next merge computes
+          # the same version for a different commit and moves that tag. The SHA
+          # tag is unique per commit, so a deployment can never be ambiguous
+          # about what it is running.
+          image="${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.ARTIFACT_REPOSITORY }}/${{ vars.IMAGE_NAME || 'du-chapters-etl' }}:${{ needs.version.outputs.sha }}"
+          echo "Deploying ${{ needs.version.outputs.version }} as $image"
+          gcloud run jobs update "${{ vars.JOB_NAME }}" \
+            --region "${{ vars.GCP_REGION }}" \
+            --image "$image"
+
+      - name: Smoke test
+        id: smoke
+        # --wait surfaces a broken migration or bad config now, rather than at
+        # 03:00 tomorrow.
+        run: |
+          gcloud run jobs execute "${{ vars.JOB_NAME }}" \
+            --region "${{ vars.GCP_REGION }}" \
+            --wait
+
+      - name: Roll back on failure
+        if: failure() && steps.deploy.outcome == 'success'
+        run: |
+          echo "::error::Verification failed; restoring ${{ steps.current.outputs.image }}"
+          gcloud run jobs update "${{ vars.JOB_NAME }}" \
+            --region "${{ vars.GCP_REGION }}" \
+            --image "${{ steps.current.outputs.image }}"
+
+  tag:
+    name: Tag the release
+    runs-on: ubuntu-latest
+    needs: [version, deploy]
+    # Tagging last is deliberate: a version tag then means "this commit reached
+    # production and passed its smoke test", not merely "this commit was built".
+    if: ${{ needs.version.outputs.is_new == 'true' && needs.deploy.result == 'success' }}
+
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Create and push the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          # Re-running a successful deploy must not fail on an existing tag.
+          if git rev-parse "$VERSION" >/dev/null 2>&1; then
+            echo "$VERSION already exists; nothing to do."
+            exit 0
+          fi
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$VERSION" "${{ github.sha }}" \
+            -m "Release $VERSION" \
+            -m "Deployed to ${{ vars.DEPLOY_ENVIRONMENT || 'dev' }} from ${{ github.sha }}"
+          # Tags pushed with GITHUB_TOKEN do not trigger further workflow runs,
+          # so this cannot recurse.
+          git push origin "$VERSION"
+
+          gh release create "$VERSION" \
+            --title "$VERSION" \
+            --target "${{ github.sha }}" \
+            --generate-notes
+
+      - name: Summarise
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          {
+            echo "### Released \`$VERSION\`"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Commit | \`${{ needs.version.outputs.sha }}\` |"
+            echo "| Job | \`${{ vars.JOB_NAME }}\` |"
+            echo "| Environment | ${{ vars.DEPLOY_ENVIRONMENT || 'dev' }} |"
+          } >> "$GITHUB_STEP_SUMMARY"

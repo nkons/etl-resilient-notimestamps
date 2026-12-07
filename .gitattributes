@@ -1,0 +1,9 @@
+# Normalise line endings so a Windows checkout does not rewrite every file.
+* text=auto eol=lf
+
+# Keep shell and SQL LF even if a contributor's editor prefers otherwise.
+*.sh   text eol=lf
+*.sql  text eol=lf
+
+# Lockfile-ish and generated content should not clutter diffs.
+*.lock linguist-generated=true

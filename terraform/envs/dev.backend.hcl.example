@@ -1,0 +1,3 @@
+# terraform init -backend-config=envs/dev.backend.hcl
+bucket = "my-org-tfstate"
+prefix = "du-chapters-etl/dev"

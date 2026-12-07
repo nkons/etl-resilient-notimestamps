@@ -1,0 +1,41 @@
+# Copy to dev.tfvars and fill in. Never commit a real tfvars file.
+
+project_id        = "my-gcp-project"
+region            = "europe-west2"
+environment       = "dev"
+github_repository = "my-org/etl-resilient-notimestamps"
+
+# CI overrides this with the commit SHA.
+image_tag  = "latest"
+image_name = "du-chapters-etl"
+
+# Scope. Defaults to California; the dataset also covers OR and WA ("CA,OR,WA").
+states = "CA"
+
+# Daily at 03:00 UTC. UTC avoids DST giving a duplicate or missing run.
+schedule_cron           = "0 3 * * *"
+schedule_timezone       = "Etc/UTC"
+schedule_interval_hours = 24
+
+# Below the 24-hour schedule, so every daily run reconciles and picks up edits
+# and deletions the same day.
+reconcile_interval_hours = 20
+
+# Sizing. 177 rows does not need much.
+db_edition           = "ENTERPRISE" # ENTERPRISE_PLUS needs a db-perf-optimized-N-* tier
+db_tier              = "db-f1-micro"
+db_availability_type = "ZONAL"
+deletion_protection  = false
+
+# Warning emails. Terraform creates a notification channel per address; GCP
+# sends each one a verification email the first time.
+alert_email_addresses = ["data-platform-oncall@example.com"]
+
+# Existing PagerDuty/Slack channels to notify as well.
+notification_channel_ids = []
+
+# Warn if the table has not been confirmed against the source for this long.
+# Must exceed schedule_interval_hours, or a healthy pipeline alerts simply for
+# not having reached its next run. The "no report at all" condition waits
+# min(this, 25h): Cloud Monitoring cannot wait longer for missing data.
+table_freshness_alert_hours = 26
